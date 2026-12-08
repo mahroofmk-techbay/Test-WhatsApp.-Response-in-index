@@ -1,359 +1,366 @@
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 
-const VERIFY_TOKEN = Deno.env.get("WA_VERIFY_TOKEN") ?? "";
-const WA_TOKEN = Deno.env.get("WA_ACCESS_TOKEN") ?? "";
-const WA_PHONE_ID = Deno.env.get("WA_PHONE_NUMBER_ID") ?? "";
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
-const SUPABASE_SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+const WHATSAPP_TOKEN = Deno.env.get("WHATSAPP_TOKEN") ?? "";
+const WHATSAPP_PHONE_NUMBER_ID = Deno.env.get("WHATSAPP_PHONE_NUMBER_ID") ?? "";
+const WHATSAPP_VERIFY_TOKEN = Deno.env.get("WHATSAPP_VERIFY_TOKEN") ?? "";
 
-const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
-
-interface Subscriber {
-  phone_number?: string | null;
-  client_id?: string | null;
-  owner_id?: string | null;
-  is_active?: boolean | null;
+interface BranchRow {
+  branch_id: string;
+  branch_name: string;
 }
 
-async function sendWhatsAppText(
-  to: string,
-  body: string
-): Promise<{ ok: boolean; status: number; detail: string }> {
-  if (!WA_TOKEN || !WA_PHONE_ID) {
-    return {
-      ok: false,
-      status: 500,
-      detail: "Missing WA_ACCESS_TOKEN or WA_PHONE_NUMBER_ID secret",
-    };
+interface BranchUserRow {
+  client_id: string;
+  wa_phone: string;
+  display_name?: string;
+  role: "owner" | "branch_manager" | string;
+  branch_id: string;
+  branch_name?: string;
+  is_active: boolean;
+}
+
+interface BillRow {
+  branch_id?: string | null;
+  final_total?: number | string | null;
+  total_amount?: number | string | null;
+  paid_amount?: number | string | null;
+  credit_due?: number | string | null;
+  payment_method?: string | null;
+  created_at?: string | null;
+  status?: string | null;
+}
+
+interface ProductRow {
+  name: string;
+  stock: number | string;
+  branch_id?: string | null;
+}
+
+function normalizePhone(raw: unknown): string {
+  return String(raw ?? "").replace(/\D/g, "");
+}
+
+function toNum(v: unknown): number {
+  const n = Number(v ?? 0);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function parseReportCommand(text: string): { cmd: "today" | "month" | "stock"; branchQuery: string } | null {
+  const clean = text.trim().toLowerCase().replace(/\s+/g, " ");
+  if (!clean) return null;
+
+  const parts = clean.split(" ");
+  const cmd = parts[0];
+  if (cmd !== "today" && cmd !== "month" && cmd !== "stock") {
+    return null;
   }
 
-  try {
-    const res = await fetch(
-      `https://graph.facebook.com/v20.0/${WA_PHONE_ID}/messages`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${WA_TOKEN}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          messaging_product: "whatsapp",
-          to,
-          type: "text",
-          text: { body },
-        }),
-      }
-    );
-
-    const text = await res.text();
-    if (!res.ok) {
-      console.error("WhatsApp send failed:", res.status, text);
-      return { ok: false, status: res.status, detail: text };
-    }
-    return { ok: true, status: res.status, detail: text };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error("WhatsApp fetch error:", msg);
-    return { ok: false, status: 500, detail: msg };
-  }
+  const branchQuery = parts.slice(1).join(" ").trim();
+  return { cmd, branchQuery };
 }
 
-function getTodayIST(): string {
-  const now = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
-  return now.toISOString().slice(0, 10);
-}
+function resolveBranchForOwner(branches: BranchRow[], branchQuery: string): BranchRow | null {
+  if (!branchQuery) return null;
+  const q = branchQuery.toLowerCase();
 
-function isNonDraftBill(status: unknown): boolean {
-  return String(status ?? "").trim().toUpperCase() !== "DRAFT";
-}
-
-async function resolveClientIds(sub: Subscriber): Promise<string[]> {
-  const ids = new Set<string>();
-
-  if (sub.owner_id && String(sub.owner_id).trim() !== "") {
-    const { data: branches, error } = await supabase
-      .from("client_workspaces")
-      .select("client_id")
-      .eq("owner_id", sub.owner_id)
-      .eq("role", "branch");
-
-    if (!error && Array.isArray(branches)) {
-      for (const b of branches) {
-        if (b.client_id && String(b.client_id).trim() !== "") {
-          ids.add(String(b.client_id).trim());
-        }
-      }
-    }
-  }
-
-  if (ids.size === 0 && sub.client_id && String(sub.client_id).trim() !== "") {
-    ids.add(String(sub.client_id).trim());
-  }
-
-  return Array.from(ids);
-}
-
-function formatMenu(): string {
-  return [
-    "*TechBay POS WhatsApp Reports*",
-    "Reply with a keyword:",
-    "• *TODAY* - Today's sales & bill count",
-    "• *MONTH* - This month's sales summary",
-    "• *STOCK* - Low stock items (<= 5)",
-    "• *CREDIT* - Pending credit bills",
-  ].join("\n");
-}
-
-async function generateReport(command: string, sub: Subscriber): Promise<string> {
-  const cmd = command.trim().toUpperCase();
-  const today = getTodayIST();
-  const monthPrefix = today.slice(0, 7);
-
-  if (
-    cmd === "" ||
-    cmd === "HELP" ||
-    cmd === "MENU" ||
-    cmd === "REPORT" ||
-    cmd === "HI" ||
-    cmd === "HELLO"
-  ) {
-    return formatMenu();
-  }
-
-  const clientIds = await resolveClientIds(sub);
-
-  if (cmd === "TODAY" || cmd === "SALES") {
-    let query = supabase
-      .from("bills")
-      .select("final_total, payment_method, status, created_at, client_id");
-
-    if (clientIds.length > 0) {
-      query = query.in("client_id", clientIds);
-    }
-
-    const { data, error } = await query;
-    if (error) {
-      return `Error fetching TODAY report: ${error.message}`;
-    }
-
-    const rows = (data ?? []).filter(
+  return (
+    branches.find(
       (b) =>
-        isNonDraftBill(b.status) &&
-        String(b.created_at ?? "").trim().startsWith(today)
-    );
-
-    const total = rows.reduce((sum, b) => sum + Number(b.final_total ?? 0), 0);
-    const cash = rows
-      .filter((b) => String(b.payment_method ?? "").trim().toLowerCase() === "cash")
-      .reduce((sum, b) => sum + Number(b.final_total ?? 0), 0);
-    const upi = rows
-      .filter((b) => String(b.payment_method ?? "").trim().toLowerCase() === "upi")
-      .reduce((sum, b) => sum + Number(b.final_total ?? 0), 0);
-
-    return [
-      `*Today's Sales Report (${today})*`,
-      `Bills: ${rows.length}`,
-      `Total Sales: INR ${total.toFixed(2)}`,
-      `Cash: INR ${cash.toFixed(2)} | UPI: INR ${upi.toFixed(2)}`,
-    ].join("\n");
-  }
-
-  if (cmd === "MONTH") {
-    let query = supabase
-      .from("bills")
-      .select("final_total, status, created_at, client_id");
-
-    if (clientIds.length > 0) {
-      query = query.in("client_id", clientIds);
-    }
-
-    const { data, error } = await query;
-    if (error) {
-      return `Error fetching MONTH report: ${error.message}`;
-    }
-
-    const rows = (data ?? []).filter(
+        String(b.branch_name || "").toLowerCase() === q ||
+        String(b.branch_id || "").toLowerCase() === q
+    ) ??
+    branches.find(
       (b) =>
-        isNonDraftBill(b.status) &&
-        String(b.created_at ?? "").trim().startsWith(monthPrefix)
-    );
-
-    const total = rows.reduce((sum, b) => sum + Number(b.final_total ?? 0), 0);
-    return [
-      `*Monthly Report (${monthPrefix})*`,
-      `Total Bills: ${rows.length}`,
-      `Gross Sales: INR ${total.toFixed(2)}`,
-    ].join("\n");
-  }
-
-  if (cmd === "STOCK") {
-    let query = supabase
-      .from("products")
-      .select("name, stock, client_id")
-      .lte("stock", 5)
-      .order("stock", { ascending: true })
-      .limit(15);
-
-    if (clientIds.length > 0) {
-      query = query.in("client_id", clientIds);
-    }
-
-    const { data, error } = await query;
-    if (error) {
-      return `Error fetching STOCK report: ${error.message}`;
-    }
-
-    const list = (data ?? [])
-      .map((p) => `• ${p.name ?? "Item"}: ${Number(p.stock ?? 0)}`)
-      .join("\n");
-
-    return `*Low Stock Alert (<= 5)*\n${list || "All items well stocked."}`;
-  }
-
-  if (cmd === "CREDIT") {
-    let query = supabase
-      .from("bills")
-      .select("customer_name, credit_due, status, client_id")
-      .gt("credit_due", 0);
-
-    if (clientIds.length > 0) {
-      query = query.in("client_id", clientIds);
-    }
-
-    const { data, error } = await query;
-    if (error) {
-      return `Error fetching CREDIT report: ${error.message}`;
-    }
-
-    const rows = (data ?? []).filter((b) => isNonDraftBill(b.status));
-    const dueSum = rows.reduce((sum, b) => sum + Number(b.credit_due ?? 0), 0);
-    const list = rows
-      .slice(0, 10)
-      .map(
-        (b) =>
-          `• ${b.customer_name || "Customer"}: INR ${Number(b.credit_due ?? 0).toFixed(2)}`
-      )
-      .join("\n");
-
-    return `*Pending Credit (INR ${dueSum.toFixed(2)})*\n${list || "No pending credit."}`;
-  }
-
-  return `Unknown command "${command}". Reply *REPORT* to see available commands.`;
+        String(b.branch_name || "").toLowerCase().includes(q) ||
+        String(b.branch_id || "").toLowerCase().includes(q)
+    ) ??
+    null
+  );
 }
 
-function extractIncomingMessage(payload: Record<string, unknown>): {
-  fromPhone: string;
-  textBody: string;
-} {
-  // Supports direct Supabase Test payload: {"from": "919037900980", "body": "TODAY"}
-  if (typeof payload.from === "string" || typeof payload.body === "string") {
-    return {
-      fromPhone: String(payload.from ?? "").trim(),
-      textBody: String(payload.body ?? "").trim(),
+function getDatePrefix(cmd: "today" | "month" | "stock"): string | null {
+  // IST (+05:30) date helper
+  const nowIst = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+  const yyyy = nowIst.getUTCFullYear();
+  const mm = String(nowIst.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(nowIst.getUTCDate()).padStart(2, "0");
+
+  if (cmd === "today") return `${yyyy}-${mm}-${dd}`;
+  if (cmd === "month") return `${yyyy}-${mm}`;
+  return null;
+}
+
+async function sbFetch<T>(path: string): Promise<T[]> {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+    throw new Error("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY");
+  }
+
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+    headers: {
+      apikey: SUPABASE_SERVICE_ROLE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+      "Content-Type": "application/json",
+    },
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Supabase GET ${path} failed (${res.status}): ${errText}`);
+  }
+
+  return (await res.json()) as T[];
+}
+
+async function sendWhatsAppText(toPhone: string, bodyText: string): Promise<void> {
+  if (!WHATSAPP_TOKEN || !WHATSAPP_PHONE_NUMBER_ID) {
+    console.error("Missing WHATSAPP_TOKEN or WHATSAPP_PHONE_NUMBER_ID");
+    return;
+  }
+
+  const cleanTo = normalizePhone(toPhone);
+  const url = `https://graph.facebook.com/v21.0/${WHATSAPP_PHONE_NUMBER_ID}/messages`;
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${WHATSAPP_TOKEN}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      messaging_product: "whatsapp",
+      to: cleanTo,
+      type: "text",
+      text: {
+        preview_url: false,
+        body: bodyText,
+      },
+    }),
+  });
+
+  if (!res.ok) {
+    const errBody = await res.text();
+    console.error(`WhatsApp send error (${res.status}):`, errBody);
+  }
+}
+
+async function handleReportMessage(fromPhone: string, messageText: string): Promise<boolean> {
+  const parsed = parseReportCommand(messageText);
+  if (!parsed) return false;
+
+  const { cmd, branchQuery } = parsed;
+  const phone = normalizePhone(fromPhone);
+
+  const users = await sbFetch<BranchUserRow>(
+    `whatsapp_branch_users?wa_phone=eq.${encodeURIComponent(phone)}&is_active=eq.true&select=*`
+  );
+
+  if (!users.length) {
+    await sendWhatsAppText(phone, "Your WhatsApp number is not registered for branch reports.");
+    return true;
+  }
+
+  const user = users[0];
+  const clientId = user.client_id;
+
+  const branches = await sbFetch<BranchRow>(
+    `branches?client_id=eq.${encodeURIComponent(clientId)}&select=branch_id,branch_name`
+  );
+
+  const branchNameById = new Map<string, string>(
+    branches.map((b) => [String(b.branch_id), String(b.branch_name || b.branch_id)])
+  );
+
+  let targetBranch: BranchRow | null = null;
+
+  if (user.role === "branch_manager") {
+    // Branch manager is strictly scoped to their assigned branch
+    targetBranch = {
+      branch_id: user.branch_id,
+      branch_name: user.branch_name || branchNameById.get(user.branch_id) || user.branch_id,
     };
+  } else if (user.role === "owner") {
+    if (branchQuery) {
+      const matched = resolveBranchForOwner(branches, branchQuery);
+      if (!matched) {
+        const available = branches.map((b) => b.branch_name).join(", ");
+        await sendWhatsAppText(
+          phone,
+          `Branch "${branchQuery}" not found. Available branches: ${available || "None"}`
+        );
+        return true;
+      }
+      targetBranch = matched;
+    }
   }
 
-  // Supports standard Meta WhatsApp webhook payload
-  const entry = Array.isArray(payload.entry) ? payload.entry[0] : undefined;
-  const changes =
-    entry && typeof entry === "object" && Array.isArray((entry as Record<string, unknown>).changes)
-      ? ((entry as Record<string, unknown>).changes as Array<Record<string, unknown>>)[0]
-      : undefined;
-  const value =
-    changes && typeof changes === "object"
-      ? (changes.value as Record<string, unknown> | undefined)
-      : undefined;
-  const messages =
-    value && Array.isArray(value.messages)
-      ? (value.messages as Array<Record<string, unknown>>)[0]
-      : undefined;
+  if (cmd === "stock") {
+    let prodQuery = `products?client_id=eq.${encodeURIComponent(clientId)}&stock=lte.5&order=name.asc&select=name,stock,branch_id`;
+    if (targetBranch) {
+      prodQuery += `&branch_id=eq.${encodeURIComponent(targetBranch.branch_id)}`;
+    }
 
-  if (!messages || messages.type !== "text") {
-    return { fromPhone: "", textBody: "" };
+    const lowStock = await sbFetch<ProductRow>(prodQuery);
+    const header = targetBranch
+      ? `*Low Stock (<= 5) — ${targetBranch.branch_name}*`
+      : `*Low Stock (<= 5) — All Branches*`;
+
+    if (!lowStock.length) {
+      await sendWhatsAppText(phone, `${header}\nNo items with stock <= 5.`);
+      return true;
+    }
+
+    const lines = lowStock.map((p) => {
+      const bLabel = targetBranch
+        ? ""
+        : ` [${branchNameById.get(String(p.branch_id || "")) || p.branch_id || "General"}]`;
+      return `• ${p.name}${bLabel}: *${toNum(p.stock)}*`;
+    });
+
+    await sendWhatsAppText(phone, `${header}\n\n${lines.join("\n")}`);
+    return true;
   }
 
-  const textObj =
-    typeof messages.text === "object" && messages.text !== null
-      ? (messages.text as Record<string, unknown>)
-      : {};
+  // "today" or "month"
+  const prefix = getDatePrefix(cmd)!;
+  let billsQuery = `bills?client_id=eq.${encodeURIComponent(clientId)}&created_at=like.${encodeURIComponent(`${prefix}*`)}&select=*`;
+  if (targetBranch) {
+    billsQuery += `&branch_id=eq.${encodeURIComponent(targetBranch.branch_id)}`;
+  }
 
-  return {
-    fromPhone: String(messages.from ?? "").trim(),
-    textBody: String(textObj.body ?? "").trim(),
-  };
+  const rawBills = await sbFetch<BillRow>(billsQuery);
+  const bills = rawBills.filter((b) => {
+    const st = String(b.status || "COMPLETED").toUpperCase();
+    return st !== "DRAFT" && st !== "CANCELLED" && st !== "VOID" && st !== "RETURNED";
+  });
+
+  const periodTitle = cmd === "today" ? `Today (${prefix})` : `Month (${prefix})`;
+
+  if (targetBranch) {
+    let total = 0;
+    let cash = 0;
+    let upi = 0;
+    let credit = 0;
+
+    for (const b of bills) {
+      const amt = toNum(b.final_total ?? b.total_amount ?? 0);
+      total += amt;
+
+      const mode = String(b.payment_method || "").toLowerCase();
+      if (mode === "cash") cash += amt;
+      else if (mode === "upi") upi += amt;
+      else if (mode === "credit") credit += toNum(b.credit_due ?? amt);
+    }
+
+    const msg =
+      `*${periodTitle} Report — ${targetBranch.branch_name}*\n` +
+      `• Bills: *${bills.length}*\n` +
+      `• *Total Sales: ${total.toFixed(2)}*\n` +
+      `• Cash: ${cash.toFixed(2)} | UPI: ${upi.toFixed(2)} | Credit Due: ${credit.toFixed(2)}`;
+
+    await sendWhatsAppText(phone, msg);
+    return true;
+  }
+
+  // Owner sent bare "today" or "month" -> overall + per-branch breakdown
+  const perBranch = new Map<string, { name: string; count: number; total: number }>();
+  for (const b of branches) {
+    perBranch.set(String(b.branch_id), {
+      name: String(b.branch_name || b.branch_id),
+      count: 0,
+      total: 0,
+    });
+  }
+
+  let grandTotal = 0;
+  for (const b of bills) {
+    const bId = String(b.branch_id || "UNASSIGNED");
+    const amt = toNum(b.final_total ?? b.total_amount ?? 0);
+    grandTotal += amt;
+
+    if (!perBranch.has(bId)) {
+      perBranch.set(bId, {
+        name: branchNameById.get(bId) || bId,
+        count: 0,
+        total: 0,
+      });
+    }
+    const entry = perBranch.get(bId)!;
+    entry.count += 1;
+    entry.total += amt;
+  }
+
+  const breakdownLines = Array.from(perBranch.values()).map(
+    (x) => `• *${x.name}*: ${x.count} bills — *${x.total.toFixed(2)}*`
+  );
+
+  const msg =
+    `*${periodTitle} Report — All Branches*\n` +
+    `• Total Bills: *${bills.length}*\n` +
+    `• *Grand Total: ${grandTotal.toFixed(2)}*\n\n` +
+    `*By Branch:*\n${breakdownLines.join("\n") || "No bills found."}`;
+
+  await sendWhatsAppText(phone, msg);
+  return true;
 }
 
 Deno.serve(async (req: Request) => {
   const url = new URL(req.url);
 
+  // 1. Meta Webhook Verification (GET)
   if (req.method === "GET") {
     const mode = url.searchParams.get("hub.mode");
     const token = url.searchParams.get("hub.verify_token");
-    const challenge = url.searchParams.get("hub.challenge");
-    if (mode === "subscribe" && token === VERIFY_TOKEN && challenge) {
+    const challenge = url.searchParams.get("hub.challenge") ?? "";
+
+    if (mode === "subscribe" && (!WHATSAPP_VERIFY_TOKEN || token === WHATSAPP_VERIFY_TOKEN)) {
       return new Response(challenge, { status: 200 });
     }
     return new Response("Forbidden", { status: 403 });
   }
 
+  // 2. Incoming WhatsApp Messages (POST)
   if (req.method === "POST") {
     try {
-      const payload = (await req.json()) as Record<string, unknown>;
-      const { fromPhone, textBody } = extractIncomingMessage(payload);
+      const payload = await req.json();
+      const entries = Array.isArray(payload?.entry) ? payload.entry : [];
 
-      if (!fromPhone) {
-        return new Response(
-          JSON.stringify({ ok: true, ignored: "No text message or sender" }),
-          { status: 200, headers: { "Content-Type": "application/json" } }
-        );
+      for (const entry of entries) {
+        const changes = Array.isArray(entry?.changes) ? entry.changes : [];
+        for (const change of changes) {
+          const value = change?.value;
+          const messages = Array.isArray(value?.messages) ? value.messages : [];
+
+          for (const msg of messages) {
+            if (msg?.type !== "text") continue;
+            const fromPhone = String(msg?.from ?? "");
+            const textBody = String(msg?.text?.body ?? "");
+            if (!fromPhone || !textBody) continue;
+
+            try {
+              await handleReportMessage(fromPhone, textBody);
+            } catch (err) {
+              console.error("Report command error:", err);
+              await sendWhatsAppText(
+                fromPhone,
+                "Sorry, could not generate the report right now. Please try again."
+              );
+            }
+          }
+        }
       }
 
-      const { data: sub, error: subError } = await supabase
-        .from("whatsapp_subscribers")
-        .select("phone_number, client_id, owner_id, is_active")
-        .eq("phone_number", fromPhone)
-        .eq("is_active", true)
-        .maybeSingle();
-
-      if (subError) {
-        return new Response(
-          JSON.stringify({ ok: false, step: "subscriber_lookup", error: subError.message }),
-          { status: 200, headers: { "Content-Type": "application/json" } }
-        );
-      }
-
-      if (!sub) {
-        const sent = await sendWhatsAppText(
-          fromPhone,
-          `Number ${fromPhone} is not an active subscriber in TechBay POS.`
-        );
-        return new Response(
-          JSON.stringify({ ok: false, step: "inactive_subscriber", sent }),
-          { status: 200, headers: { "Content-Type": "application/json" } }
-        );
-      }
-
-      const reply = await generateReport(textBody, sub);
-      const sent = await sendWhatsAppText(fromPhone, reply);
-
-      return new Response(
-        JSON.stringify({
-          ok: sent.ok,
-          fromPhone,
-          command: textBody,
-          replyPreview: reply,
-          metaSendStatus: sent.status,
-          metaResponse: sent.detail,
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } }
-      );
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error("Webhook POST error:", msg);
-      return new Response(
-        JSON.stringify({ ok: false, step: "post_handler", error: msg }),
-        { status: 200, headers: { "Content-Type": "application/json" } }
-      );
+      console.error("Webhook POST error:", err);
+      return new Response(JSON.stringify({ ok: false }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
     }
   }
 
