@@ -4,6 +4,7 @@ const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
 
 const WHATSAPP_TOKEN =
+  Deno.env.get("WA_ACCESS_TOKEN") ??
   Deno.env.get("WHATSAPP_TOKEN") ??
   Deno.env.get("ACCESS_TOKEN") ??
   Deno.env.get("META_ACCESS_TOKEN") ??
@@ -11,12 +12,14 @@ const WHATSAPP_TOKEN =
   "";
 
 const WHATSAPP_PHONE_NUMBER_ID =
+  Deno.env.get("WA_PHONE_NUMBER_ID") ??
   Deno.env.get("WHATSAPP_PHONE_NUMBER_ID") ??
   Deno.env.get("PHONE_NUMBER_ID") ??
   Deno.env.get("META_PHONE_NUMBER_ID") ??
   "";
 
 const WHATSAPP_VERIFY_TOKEN =
+  Deno.env.get("WA_VERIFY_TOKEN") ??
   Deno.env.get("WHATSAPP_VERIFY_TOKEN") ??
   Deno.env.get("VERIFY_TOKEN") ??
   "";
@@ -128,7 +131,12 @@ async function sbFetch<T>(path: string): Promise<T[]> {
 
 async function sendWhatsAppText(toPhone: string, bodyText: string): Promise<void> {
   if (!WHATSAPP_TOKEN || !WHATSAPP_PHONE_NUMBER_ID) {
-    console.error("ENV MISSING -> token:", Boolean(WHATSAPP_TOKEN), "phoneId:", Boolean(WHATSAPP_PHONE_NUMBER_ID));
+    console.error(
+      "ENV MISSING -> token:",
+      Boolean(WHATSAPP_TOKEN),
+      "phoneId:",
+      Boolean(WHATSAPP_PHONE_NUMBER_ID)
+    );
     return;
   }
 
