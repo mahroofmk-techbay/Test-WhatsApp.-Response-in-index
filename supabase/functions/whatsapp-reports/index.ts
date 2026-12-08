@@ -2,9 +2,24 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
-const WHATSAPP_TOKEN = Deno.env.get("WHATSAPP_TOKEN") ?? "";
-const WHATSAPP_PHONE_NUMBER_ID = Deno.env.get("WHATSAPP_PHONE_NUMBER_ID") ?? "";
-const WHATSAPP_VERIFY_TOKEN = Deno.env.get("WHATSAPP_VERIFY_TOKEN") ?? "";
+
+const WHATSAPP_TOKEN =
+  Deno.env.get("WHATSAPP_TOKEN") ??
+  Deno.env.get("ACCESS_TOKEN") ??
+  Deno.env.get("META_ACCESS_TOKEN") ??
+  Deno.env.get("WHATSAPP_ACCESS_TOKEN") ??
+  "";
+
+const WHATSAPP_PHONE_NUMBER_ID =
+  Deno.env.get("WHATSAPP_PHONE_NUMBER_ID") ??
+  Deno.env.get("PHONE_NUMBER_ID") ??
+  Deno.env.get("META_PHONE_NUMBER_ID") ??
+  "";
+
+const WHATSAPP_VERIFY_TOKEN =
+  Deno.env.get("WHATSAPP_VERIFY_TOKEN") ??
+  Deno.env.get("VERIFY_TOKEN") ??
+  "";
 
 interface BranchRow {
   branch_id: string;
@@ -15,7 +30,7 @@ interface BranchUserRow {
   client_id: string;
   wa_phone: string;
   display_name?: string;
-  role: "owner" | "branch_manager" | string;
+  role: string;
   branch_id: string;
   branch_name?: string;
   is_active: boolean;
@@ -25,7 +40,6 @@ interface BillRow {
   branch_id?: string | null;
   final_total?: number | string | null;
   total_amount?: number | string | null;
-  paid_amount?: number | string | null;
   credit_due?: number | string | null;
   payment_method?: string | null;
   created_at?: string | null;
@@ -81,7 +95,6 @@ function resolveBranchForOwner(branches: BranchRow[], branchQuery: string): Bran
 }
 
 function getDatePrefix(cmd: "today" | "month" | "stock"): string | null {
-  // IST (+05:30) date helper
   const nowIst = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
   const yyyy = nowIst.getUTCFullYear();
   const mm = String(nowIst.getUTCMonth() + 1).padStart(2, "0");
@@ -115,7 +128,7 @@ async function sbFetch<T>(path: string): Promise<T[]> {
 
 async function sendWhatsAppText(toPhone: string, bodyText: string): Promise<void> {
   if (!WHATSAPP_TOKEN || !WHATSAPP_PHONE_NUMBER_ID) {
-    console.error("Missing WHATSAPP_TOKEN or WHATSAPP_PHONE_NUMBER_ID");
+    console.error("ENV MISSING -> token:", Boolean(WHATSAPP_TOKEN), "phoneId:", Boolean(WHATSAPP_PHONE_NUMBER_ID));
     return;
   }
 
@@ -139,26 +152,27 @@ async function sendWhatsAppText(toPhone: string, bodyText: string): Promise<void
     }),
   });
 
+  const respText = await res.text();
   if (!res.ok) {
-    const errBody = await res.text();
-    console.error(`WhatsApp send error (${res.status}):`, errBody);
+    console.error(`WhatsApp send error (${res.status}):`, respText);
   }
 }
 
-async function handleReportMessage(fromPhone: string, messageText: string): Promise<boolean> {
+async function handleReportMessage(fromPhone: string, messageText: string): Promise<void> {
+  const phone = normalizePhone(fromPhone);
   const parsed = parseReportCommand(messageText);
-  if (!parsed) return false;
+  if (!parsed) return;
 
   const { cmd, branchQuery } = parsed;
-  const phone = normalizePhone(fromPhone);
+  const last10 = phone.length >= 10 ? phone.slice(-10) : phone;
 
   const users = await sbFetch<BranchUserRow>(
-    `whatsapp_branch_users?wa_phone=eq.${encodeURIComponent(phone)}&is_active=eq.true&select=*`
+    `whatsapp_branch_users?is_active=eq.true&or=(wa_phone.eq.${encodeURIComponent(phone)},wa_phone.eq.${encodeURIComponent("91" + last10)},wa_phone.eq.${encodeURIComponent(last10)})&select=*`
   );
 
   if (!users.length) {
-    await sendWhatsAppText(phone, "Your WhatsApp number is not registered for branch reports.");
-    return true;
+    await sendWhatsAppText(phone, `Number ${phone} is not registered for branch reports.`);
+    return;
   }
 
   const user = users[0];
@@ -175,24 +189,21 @@ async function handleReportMessage(fromPhone: string, messageText: string): Prom
   let targetBranch: BranchRow | null = null;
 
   if (user.role === "branch_manager") {
-    // Branch manager is strictly scoped to their assigned branch
     targetBranch = {
       branch_id: user.branch_id,
       branch_name: user.branch_name || branchNameById.get(user.branch_id) || user.branch_id,
     };
-  } else if (user.role === "owner") {
-    if (branchQuery) {
-      const matched = resolveBranchForOwner(branches, branchQuery);
-      if (!matched) {
-        const available = branches.map((b) => b.branch_name).join(", ");
-        await sendWhatsAppText(
-          phone,
-          `Branch "${branchQuery}" not found. Available branches: ${available || "None"}`
-        );
-        return true;
-      }
-      targetBranch = matched;
+  } else if (user.role === "owner" && branchQuery) {
+    const matched = resolveBranchForOwner(branches, branchQuery);
+    if (!matched) {
+      const available = branches.map((b) => b.branch_name).join(", ");
+      await sendWhatsAppText(
+        phone,
+        `Branch "${branchQuery}" not found. Available: ${available || "None"}`
+      );
+      return;
     }
+    targetBranch = matched;
   }
 
   if (cmd === "stock") {
@@ -208,7 +219,7 @@ async function handleReportMessage(fromPhone: string, messageText: string): Prom
 
     if (!lowStock.length) {
       await sendWhatsAppText(phone, `${header}\nNo items with stock <= 5.`);
-      return true;
+      return;
     }
 
     const lines = lowStock.map((p) => {
@@ -219,10 +230,9 @@ async function handleReportMessage(fromPhone: string, messageText: string): Prom
     });
 
     await sendWhatsAppText(phone, `${header}\n\n${lines.join("\n")}`);
-    return true;
+    return;
   }
 
-  // "today" or "month"
   const prefix = getDatePrefix(cmd)!;
   let billsQuery = `bills?client_id=eq.${encodeURIComponent(clientId)}&created_at=like.${encodeURIComponent(`${prefix}*`)}&select=*`;
   if (targetBranch) {
@@ -260,10 +270,9 @@ async function handleReportMessage(fromPhone: string, messageText: string): Prom
       `• Cash: ${cash.toFixed(2)} | UPI: ${upi.toFixed(2)} | Credit Due: ${credit.toFixed(2)}`;
 
     await sendWhatsAppText(phone, msg);
-    return true;
+    return;
   }
 
-  // Owner sent bare "today" or "month" -> overall + per-branch breakdown
   const perBranch = new Map<string, { name: string; count: number; total: number }>();
   for (const b of branches) {
     perBranch.set(String(b.branch_id), {
@@ -302,13 +311,11 @@ async function handleReportMessage(fromPhone: string, messageText: string): Prom
     `*By Branch:*\n${breakdownLines.join("\n") || "No bills found."}`;
 
   await sendWhatsAppText(phone, msg);
-  return true;
 }
 
 Deno.serve(async (req: Request) => {
   const url = new URL(req.url);
 
-  // 1. Meta Webhook Verification (GET)
   if (req.method === "GET") {
     const mode = url.searchParams.get("hub.mode");
     const token = url.searchParams.get("hub.verify_token");
@@ -320,7 +327,6 @@ Deno.serve(async (req: Request) => {
     return new Response("Forbidden", { status: 403 });
   }
 
-  // 2. Incoming WhatsApp Messages (POST)
   if (req.method === "POST") {
     try {
       const payload = await req.json();
@@ -344,7 +350,7 @@ Deno.serve(async (req: Request) => {
               console.error("Report command error:", err);
               await sendWhatsAppText(
                 fromPhone,
-                "Sorry, could not generate the report right now. Please try again."
+                `Error: ${err instanceof Error ? err.message : String(err)}`
               );
             }
           }
